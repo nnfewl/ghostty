@@ -2,7 +2,7 @@
 # detect-upstream.sh
 #
 # Queries upstream ghostty-org/ghostty for the current state of the two
-# channels we track (main + latest stable X.Y.x branch) and decides whether
+# channels we track (main + latest stable release tag) and decides whether
 # either needs a new build (based on whether a Release already exists for the
 # current upstream SHA).
 #
@@ -21,23 +21,9 @@ UPSTREAM="ghostty-org/ghostty"
 main_full_sha=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
 main_sha="${main_full_sha:0:7}"
 
-# --- stable channel: highest X.Y.x branch ---------------------------------
-stable_branch=$(
-  gh api --paginate "repos/$UPSTREAM/branches" --jq '.[].name' \
-    | grep -E '^[0-9]+\.[0-9]+\.x$' \
-    | sort -V \
-    | tail -1
-)
-if [[ -z "$stable_branch" ]]; then
-  echo "ERROR: no X.Y.x branch found upstream" >&2
-  exit 1
-fi
-stable_full_sha=$(gh api "repos/$UPSTREAM/branches/$stable_branch" --jq .commit.sha)
-stable_sha="${stable_full_sha:0:7}"
-
-# Latest semver tag reachable from the stable branch (e.g. v1.3.1 -> 1.3.1).
-# We list all tags, keep those matching vX.Y.Z, sort, and pick the highest
-# that is an ancestor of stable_full_sha.
+# --- stable channel: highest release tag, resolved to its commit -----------
+# A release does not necessarily have a matching X.Y.x branch. Use the tag
+# for detection, rebasing, and building so version and source cannot diverge.
 stable_version=$(
   gh api --paginate "repos/$UPSTREAM/tags" --jq '.[] | select(.name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .name' \
     | sed 's/^v//' \
@@ -48,24 +34,39 @@ if [[ -z "$stable_version" ]]; then
   echo "ERROR: no vX.Y.Z tag found upstream" >&2
   exit 1
 fi
+stable_tag="v$stable_version"
+# The commits endpoint also dereferences annotated tags.
+stable_full_sha=$(gh api "repos/$UPSTREAM/commits/$stable_tag" --jq .sha)
+stable_sha="${stable_full_sha:0:7}"
+
+# Read once, and let API errors fail detection instead of treating them as
+# an empty release list. Draft releases do not count as published builds.
+release_tags=$(gh release list --limit 200 --json tagName,isDraft \
+  --jq '.[] | select(.isDraft == false) | .tagName')
 
 # --- needs-build check: does a release with this SHA already exist? -------
 release_exists() {
   local prefix="$1"
   local sha="$2"
-  gh release list --limit 200 --json tagName --jq '.[].tagName' \
-    | grep -E "^${prefix}-.*-${sha}$" \
-    || true
+  local tag
+  while IFS= read -r tag; do
+    if [[ "$tag" == "$prefix"-*-"$sha" ]]; then
+      return 0
+    fi
+  done <<< "$release_tags"
+  return 1
 }
 
 # Extract the 7-char SHA from the most recent release tag for a channel.
 last_built_sha() {
   local prefix="$1"
-  gh release list --limit 200 --json tagName --jq '.[].tagName' \
-    | grep -E "^${prefix}-" \
-    | head -1 \
-    | grep -oE '[a-f0-9]{7}$' \
-    || true
+  local tag
+  while IFS= read -r tag; do
+    if [[ "$tag" == "$prefix"-* ]]; then
+      printf '%s\n' "${tag##*-}"
+      return 0
+    fi
+  done <<< "$release_tags"
 }
 
 # Paths that never affect the compiled binary.  If a commit touches ONLY
@@ -112,17 +113,17 @@ has_code_changes() {
   local filter
   filter=$(printf '%s\n' "${NON_CODE_PATTERNS[@]}" | paste -sd'|' -)
 
-  local code_files
-  code_files=$(
-    gh api "repos/$UPSTREAM/compare/${prev_sha}...${curr_sha}" \
-      --jq '.files[].filename' 2>/dev/null \
-    | grep -vE "$filter" \
-    || true
-  )
+  local changed_files code_files
+  if ! changed_files=$(gh api "repos/$UPSTREAM/compare/${prev_sha}...${curr_sha}" \
+      --jq '.files[].filename'); then
+    echo "::warning::Cannot compare upstream commits; building rather than skipping." >&2
+    return 0
+  fi
+  code_files=$(printf '%s\n' "$changed_files" | grep -vE "$filter" || true)
 
   if [[ -n "$code_files" ]]; then
     echo "  Code-affecting files changed:" >&2
-    echo "$code_files" | head -20 | sed 's/^/    /' >&2
+    printf '%s\n' "$code_files" | sed -n '1,20s/^/    /p' >&2
     return 0
   fi
 
@@ -130,7 +131,7 @@ has_code_changes() {
   return 1
 }
 
-if [[ -z "$(release_exists main "$main_sha")" ]]; then
+if ! release_exists main "$main_sha"; then
   prev_main=$(last_built_sha main)
   if has_code_changes "$prev_main" "$main_full_sha"; then
     build_main=true
@@ -141,13 +142,10 @@ else
   build_main=false
 fi
 
-if [[ -z "$(release_exists stable "$stable_sha")" ]]; then
-  prev_stable=$(last_built_sha stable)
-  if has_code_changes "$prev_stable" "$stable_full_sha"; then
-    build_stable=true
-  else
-    build_stable=false
-  fi
+# Publish every new stable version, including tags whose changes are only
+# documentation. An existing release of a different version is not enough.
+if ! release_exists "stable-$stable_version" "$stable_sha"; then
+  build_stable=true
 else
   build_stable=false
 fi
@@ -156,7 +154,7 @@ fi
 {
   echo "main_sha=$main_sha"
   echo "main_full_sha=$main_full_sha"
-  echo "stable_branch=$stable_branch"
+  echo "stable_tag=$stable_tag"
   echo "stable_sha=$stable_sha"
   echo "stable_full_sha=$stable_full_sha"
   echo "stable_version=$stable_version"

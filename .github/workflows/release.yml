@@ -29,7 +29,7 @@ jobs:
     outputs:
       main_sha:        ${{ steps.detect.outputs.main_sha }}
       main_full_sha:   ${{ steps.detect.outputs.main_full_sha }}
-      stable_branch:   ${{ steps.detect.outputs.stable_branch }}
+      stable_tag:      ${{ steps.detect.outputs.stable_tag }}
       stable_sha:      ${{ steps.detect.outputs.stable_sha }}
       stable_full_sha: ${{ steps.detect.outputs.stable_full_sha }}
       stable_version:  ${{ steps.detect.outputs.stable_version }}
@@ -49,12 +49,11 @@ jobs:
           echo "| | sha | needs build? |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           echo "| main | \`${{ steps.detect.outputs.main_sha }}\` | ${{ steps.detect.outputs.build_main }} |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| stable (\`${{ steps.detect.outputs.stable_branch }}\` @ v${{ steps.detect.outputs.stable_version }}) | \`${{ steps.detect.outputs.stable_sha }}\` | ${{ steps.detect.outputs.build_stable }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| stable (\`${{ steps.detect.outputs.stable_tag }}\`) | \`${{ steps.detect.outputs.stable_sha }}\` | ${{ steps.detect.outputs.build_stable }} |" >> "$GITHUB_STEP_SUMMARY"
 
   # -----------------------------------------------------------------------
-  # sync-fork: fast-forward our fork's mirror branches (main + current
-  # stable X.Y.x) to match upstream HEAD. Pure mirror — we never commit
-  # to these branches, so there's never a conflict.
+  # sync-fork: mirror upstream main and the exact stable release tag.
+  # Stable releases need not have a corresponding X.Y.x branch.
   # -----------------------------------------------------------------------
   sync-fork:
     needs: detect-upstream
@@ -65,26 +64,24 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }}
-      - name: Fast-forward mirror branches + stable tag
+      - name: Sync main + stable tag
         env:
-          STABLE_BRANCH: ${{ needs.detect-upstream.outputs.stable_branch }}
-          STABLE_TAG: v${{ needs.detect-upstream.outputs.stable_version }}
+          STABLE_TAG: ${{ needs.detect-upstream.outputs.stable_tag }}
         run: |
           git config user.email "twemoji-pipeline@local"
           git config user.name  "twemoji-pipeline"
           git remote add upstream https://github.com/${{ env.UPSTREAM_REPO }}.git
-          git fetch --no-tags upstream main "$STABLE_BRANCH" "refs/tags/${STABLE_TAG}:refs/tags/${STABLE_TAG}"
+          git fetch --no-tags upstream main "refs/tags/${STABLE_TAG}:refs/tags/${STABLE_TAG}"
           # Force-push fast-forwards (no conflict possible since these
           # branches are pure mirrors; --force-with-lease would refuse
           # if anyone manually modified them).
           git push origin \
             "refs/remotes/upstream/main:refs/heads/main" \
-            "refs/remotes/upstream/${STABLE_BRANCH}:refs/heads/${STABLE_BRANCH}" \
             "refs/tags/${STABLE_TAG}:refs/tags/${STABLE_TAG}" \
             --force
 
   # -----------------------------------------------------------------------
-  # rebase-dev-branches: rebase the 4 dev branches onto their channel
+  # rebase-dev-branches: rebase requested dev branches onto their channel
   # targets (stable tag or upstream main) and force-push. Build jobs
   # depend on this and check per-branch success flags.
   # -----------------------------------------------------------------------
@@ -97,6 +94,7 @@ jobs:
       emoji_main_ok:   ${{ steps.rebase.outputs.emoji_main_ok }}
       sbix_stable_ok:  ${{ steps.rebase.outputs.sbix_stable_ok }}
       sbix_main_ok:    ${{ steps.rebase.outputs.sbix_main_ok }}
+      has_failures:    ${{ steps.rebase.outputs.has_failures }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -109,7 +107,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           STABLE_VERSION: ${{ needs.detect-upstream.outputs.stable_version }}
+          BUILD_MAIN: ${{ needs.detect-upstream.outputs.build_main }}
+          BUILD_STABLE: ${{ needs.detect-upstream.outputs.build_stable }}
         run: bash scripts/rebase-dev-branches.sh "$STABLE_VERSION"
+
+  # Report conflicts as a failed workflow without blocking the healthy
+  # channel: build jobs depend on the per-branch outputs, not this check.
+  check-rebases:
+    needs: rebase-dev-branches
+    if: needs.rebase-dev-branches.outputs.has_failures == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report rebase failures
+        run: |
+          echo "::error::A requested dev branch could not be rebased. See the rebase-dev-branches summary and open rebase-conflict issue."
+          exit 1
 
   # -----------------------------------------------------------------------
   # Reusable composite logic via job templates would be nicer here, but
@@ -484,7 +496,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: stable-${{ needs.detect-upstream.outputs.stable_version }}-${{ needs.detect-upstream.outputs.today }}-${{ needs.detect-upstream.outputs.stable_sha }}
-          UPSTREAM_BRANCH: ${{ needs.detect-upstream.outputs.stable_branch }}
+          UPSTREAM_TAG: ${{ needs.detect-upstream.outputs.stable_tag }}
           UPSTREAM_SHA: ${{ needs.detect-upstream.outputs.stable_full_sha }}
           VERSION: ${{ needs.detect-upstream.outputs.stable_version }}
         run: |
@@ -496,7 +508,7 @@ jobs:
           cat > body.md <<EOF
           # Twemoji build of Ghostty (stable v${VERSION})
 
-          Built from upstream \`${UPSTREAM_BRANCH}\` at [${UPSTREAM_SHA}](https://github.com/${{ env.UPSTREAM_REPO }}/commit/${UPSTREAM_SHA}).
+          Built from upstream tag \`${UPSTREAM_TAG}\` at [${UPSTREAM_SHA}](https://github.com/${{ env.UPSTREAM_REPO }}/commit/${UPSTREAM_SHA}).
 
           ## Artifacts
           | Platform | Variant | File |
